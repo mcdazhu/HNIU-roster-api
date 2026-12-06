@@ -7,7 +7,7 @@ const PORT = Number(process.env.PORT || 8080);
 const CHEESE_BASE = "https://hniu.cheese.yoga/api/v1/open";
 
 function apiKey() {
-  return (process.env.CHEESE_API_KEY || "").trim();
+  return (process.env.TIMETABLE_API_KEY || "").trim();
 }
 
 function sleep(ms) {
@@ -16,7 +16,7 @@ function sleep(ms) {
 
 async function cheese(path) {
   const key = apiKey();
-  if (!key) throw new Error("server missing CHEESE_API_KEY");
+  if (!key) throw new Error("server missing TIMETABLE_API_KEY");
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 20000);
