@@ -1,10 +1,21 @@
 const express = require("express");
+const { initDb, getPool, addAudit } = require("./db");
+const { verifyPassword, signToken, requireAdmin } = require("./auth");
 
 const app = express();
-app.use(express.json({ limit: "256kb" }));
+app.use(express.json({ limit: "512kb" }));
+app.use((req, res, next) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-WX-SERVICE, X-Auth-Token");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS");
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
 
 const PORT = Number(process.env.PORT || 8080);
 const CHEESE_BASE = "https://hniu.cheese.yoga/api/v1/open";
+const ADMIN_CODE = process.env.ADMIN_LOGIN_CODE || "HNIU114514";
+const MEMBER_CODE = process.env.MEMBER_LOGIN_CODE || "HN2026";
 
 function apiKey() {
   return (process.env.TIMETABLE_API_KEY || "").trim();
@@ -55,13 +66,168 @@ function normalizeClass(name, data) {
   };
 }
 
-app.get("/health", (req, res) => {
-  res.json({ ok: true, service: "roster-api", time: new Date().toISOString() });
+app.get("/health", async (req, res) => {
+  try {
+    const pool = getPool();
+    await pool.query("SELECT 1");
+    res.json({ ok: true, service: "roster-api", db: "ok", time: new Date().toISOString() });
+  } catch (e) {
+    res.status(500).json({ ok: false, service: "roster-api", db: "error", message: String(e.message || e) });
+  }
 });
 
-// 兼容之前模板的测试接口，方便小程序先验证链路
 app.post("/api/count", (req, res) => {
   res.json({ code: 0, data: 1 });
+});
+
+app.post("/api/login", async (req, res) => {
+  try {
+    const body = req.body || {};
+    const mode = body.mode === "account" ? "account" : "member";
+
+    if (mode === "account") {
+      const username = String(body.username || "").trim();
+      const password = String(body.password || "");
+      if (!username || !password) {
+        return res.status(400).json({ code: "missing", message: "请输入账号和密码" });
+      }
+      const pool = getPool();
+      const [rows] = await pool.query(
+        "SELECT username, password_hash, name, role FROM accounts WHERE username=? AND active=1 LIMIT 1",
+        [username]
+      );
+      const account = rows[0];
+      if (!account || !verifyPassword(password, account.password_hash)) {
+        return res.status(401).json({ code: "bad_credentials", message: "账号或密码不正确" });
+      }
+      const token = signToken({ name: account.name, role: account.role, username: account.username });
+      return res.json({
+        ok: true,
+        token,
+        user: { name: account.name, role: account.role, loginType: "account" }
+      });
+    }
+
+    const code = String(body.code || "").trim();
+    const name = String(body.name || "").trim();
+    if (!code) return res.status(400).json({ code: "missing_code", message: "请输入邀请码" });
+
+    if (code === ADMIN_CODE) {
+      const adminName = (process.env.ADMIN_NAME || process.env.ADMIN_USERNAME || "mcdazhu").trim();
+      const token = signToken({ name: adminName, role: "admin", username: adminName });
+      return res.json({
+        ok: true,
+        token,
+        user: { name: adminName, role: "admin", loginType: "admin-code" }
+      });
+    }
+
+    if (code !== MEMBER_CODE) {
+      return res.status(401).json({ code: "bad_code", message: "邀请码不正确" });
+    }
+    if (!name) return res.status(400).json({ code: "missing_name", message: "请选择姓名" });
+
+    const token = signToken({ name, role: "member", username: name });
+    return res.json({
+      ok: true,
+      token,
+      user: { name, role: "member", loginType: "invite" }
+    });
+  } catch (e) {
+    res.status(500).json({ code: "login_failed", message: String(e.message || e) });
+  }
+});
+
+app.get("/api/roster/:week", async (req, res) => {
+  try {
+    const week = Number(req.params.week);
+    if (!Number.isInteger(week) || week < 1 || week > 30) {
+      return res.status(400).json({ code: "bad_week", message: "周次不正确" });
+    }
+    const pool = getPool();
+    const [rows] = await pool.query(
+      "SELECT week, data, updated_by, updated_at FROM roster_weeks WHERE week=? LIMIT 1",
+      [week]
+    );
+    if (!rows.length) {
+      return res.json({ ok: true, week, data: { duty: {}, night: {} }, empty: true });
+    }
+    const row = rows[0];
+    let data = { duty: {}, night: {} };
+    try { data = JSON.parse(row.data); } catch (e) {}
+    res.json({
+      ok: true,
+      week: row.week,
+      data: { duty: data.duty || {}, night: data.night || {} },
+      updatedBy: row.updated_by,
+      updatedAt: row.updated_at
+    });
+  } catch (e) {
+    res.status(500).json({ code: "roster_read_failed", message: String(e.message || e) });
+  }
+});
+
+app.put("/api/roster/:week", requireAdmin, async (req, res) => {
+  try {
+    const week = Number(req.params.week);
+    if (!Number.isInteger(week) || week < 1 || week > 30) {
+      return res.status(400).json({ code: "bad_week", message: "周次不正确" });
+    }
+    const body = req.body || {};
+    const data = {
+      duty: body.duty && typeof body.duty === "object" ? body.duty : {},
+      night: body.night && typeof body.night === "object" ? body.night : {}
+    };
+    const text = JSON.stringify(data);
+    if (text.length > 200000) {
+      return res.status(413).json({ code: "too_large", message: "排班数据过大" });
+    }
+
+    const pool = getPool();
+    const [oldRows] = await pool.query("SELECT data FROM roster_weeks WHERE week=? LIMIT 1", [week]);
+    const before = oldRows.length ? String(oldRows[0].data) : "";
+
+    await pool.query(
+      `INSERT INTO roster_weeks (week, data, updated_by) VALUES (?, ?, ?)
+       ON DUPLICATE KEY UPDATE data=VALUES(data), updated_by=VALUES(updated_by)`,
+      [week, text, req.user.name]
+    );
+
+    await addAudit({
+      actor: req.user.name,
+      action: "保存排班",
+      target: "第" + week + "周",
+      before,
+      after: text
+    });
+
+    res.json({ ok: true, week, savedBy: req.user.name, savedAt: new Date().toISOString() });
+  } catch (e) {
+    res.status(500).json({ code: "roster_write_failed", message: String(e.message || e) });
+  }
+});
+
+app.get("/api/audit", requireAdmin, async (req, res) => {
+  try {
+    const pool = getPool();
+    const [rows] = await pool.query(
+      "SELECT id, actor, action, target, before_text, after_text, created_at FROM audit_logs ORDER BY id DESC LIMIT 100"
+    );
+    res.json({
+      ok: true,
+      logs: rows.map(x => ({
+        id: x.id,
+        actor: x.actor,
+        action: x.action,
+        target: x.target,
+        before: x.before_text,
+        after: x.after_text,
+        at: x.created_at
+      }))
+    });
+  } catch (e) {
+    res.status(500).json({ code: "audit_failed", message: String(e.message || e) });
+  }
 });
 
 app.get("/api/timetable/class", async (req, res) => {
@@ -84,7 +250,6 @@ app.get("/api/timetable/classes", async (req, res) => {
   }
 });
 
-// 小程序一次同步多个班级；云托管到 Cheese 的 Key 只在服务端
 app.post("/api/timetable/sync", async (req, res) => {
   const input = Array.isArray(req.body && req.body.classes) ? req.body.classes : [];
   const names = [...new Set(input.map(x => String(x || "").trim().replace(/班$/, "")).filter(Boolean))].slice(0, 30);
@@ -99,7 +264,7 @@ app.post("/api/timetable/sync", async (req, res) => {
     } catch (e) {
       errors.push({ class: name, message: String(e.message || e) });
     }
-    await sleep(260); // 约 230 次/分钟以内，避免触发限流
+    await sleep(260);
   }
 
   res.json({
@@ -110,6 +275,11 @@ app.post("/api/timetable/sync", async (req, res) => {
   });
 });
 
-app.listen(PORT, "0.0.0.0", () => {
-  console.log("roster-api listening on " + PORT);
+initDb().then(() => {
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log("roster-api listening on " + PORT);
+  });
+}).catch(err => {
+  console.error("db init failed", err);
+  process.exit(1);
 });
