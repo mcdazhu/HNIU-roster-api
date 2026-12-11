@@ -1,4 +1,8 @@
+const dns = require("dns");
 const { getPool } = require("./db");
+
+// 云托管有时优先解析 IPv6，但容器没有 IPv6 出口，强制 IPv4
+try { dns.setDefaultResultOrder("ipv4first"); } catch (e) {}
 
 let tokenCache = { token: "", exp: 0 };
 
@@ -10,7 +14,19 @@ function appid() { return env("WX_APPID"); }
 function appsecret() { return env("WX_APPSECRET"); }
 
 async function httpJson(url) {
-  const res = await fetch(url);
+  let res;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    try {
+      res = await fetch(url, { signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch (e) {
+    const cause = e && e.cause ? (e.cause.message || e.cause.code || "") : "";
+    throw new Error("wechat fetch failed" + (cause ? "：" + cause : "：" + String(e.message || e)));
+  }
   const text = await res.text();
   try { return JSON.parse(text); } catch (e) { throw new Error("wechat non-json: " + text.slice(0, 120)); }
 }
@@ -120,7 +136,10 @@ async function sendOne(openid, name, templateId, dateText, workTime, shiftText) 
   return json;
 }
 
-async function runReminders() {
+async function runReminders(options) {
+  const opts = options || {};
+  const force = !!opts.force;
+  const onlyName = String(opts.member || "").trim();
   const cfg = publicConfig();
   if (!cfg.enabled) return { ok: true, skipped: "no_template" };
   if (!appid() || !appsecret()) return { ok: true, skipped: "no_app_credentials" };
@@ -165,10 +184,11 @@ async function runReminders() {
   const results = [];
 
   for (const s of shifts) {
+    if (onlyName && s.name !== onlyName) continue;
     const period = PERIODS[s.p];
     const target = hhmm(period.start) - cfg.leadMinutes;
-    // 每 5 分钟跑一次，命中提醒前 10 分钟窗口
-    if (nowMin < target || nowMin > target + 9) continue;
+    // 每 5 分钟跑一次，命中提醒前 10 分钟窗口；force=1 用于手动测试
+    if (!force && (nowMin < target || nowMin > target + 9)) continue;
 
     const [users] = await pool.query("SELECT openid FROM wx_users WHERE member_name=? LIMIT 1", [s.name]);
     if (!users.length) { skipped++; results.push({ name: s.name, status: "no_openid" }); continue; }
@@ -202,7 +222,18 @@ async function runReminders() {
     }
   }
 
-  return { ok: true, week, day, date: dateText, sent, skipped, failed, results };
+  return {
+    ok: true,
+    week,
+    day,
+    date: dateText,
+    force,
+    member: onlyName || null,
+    sent,
+    skipped,
+    failed,
+    results
+  };
 }
 
 module.exports = {

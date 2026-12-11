@@ -206,7 +206,10 @@ app.post("/api/reminder/subscribe", requireUser, async (req, res) => {
 
 app.post("/api/reminder/run", requireCron, async (req, res) => {
   try {
-    const result = await reminder.runReminders();
+    const result = await reminder.runReminders({
+      force: req.query.force === "1" || (req.body && req.body.force === true),
+      member: req.query.member || (req.body && req.body.member) || ""
+    });
     res.json(result);
   } catch (e) {
     res.status(500).json({ code: "reminder_failed", message: String(e.message || e) });
