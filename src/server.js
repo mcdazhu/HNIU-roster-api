@@ -16,6 +16,7 @@ const PORT = Number(process.env.PORT || 8080);
 const CHEESE_BASE = "https://hniu.cheese.yoga/api/v1/open";
 const ADMIN_CODE = process.env.ADMIN_LOGIN_CODE || "HNIU114514";
 const MEMBER_CODE = process.env.MEMBER_LOGIN_CODE || "HN2026";
+const LEADER_NAMES = ["张超", "周浩", "颜晨涛", "mcdazhu", "段旭明", "雷智勋"];
 
 function apiKey() {
   return (process.env.TIMETABLE_API_KEY || "").trim();
@@ -113,7 +114,10 @@ app.post("/api/login", async (req, res) => {
     if (!code) return res.status(400).json({ code: "missing_code", message: "请输入邀请码" });
 
     if (code === ADMIN_CODE) {
-      const adminName = (process.env.ADMIN_NAME || process.env.ADMIN_USERNAME || "mcdazhu").trim();
+      if (name && LEADER_NAMES.indexOf(name) < 0) {
+        return res.status(403).json({ code: "not_leader", message: "该账号不是负责人" });
+      }
+      const adminName = name || (process.env.ADMIN_NAME || process.env.ADMIN_USERNAME || "mcdazhu").trim();
       const token = signToken({ name: adminName, role: "admin", username: adminName });
       return res.json({
         ok: true,
@@ -126,6 +130,9 @@ app.post("/api/login", async (req, res) => {
       return res.status(401).json({ code: "bad_code", message: "邀请码不正确" });
     }
     if (!name) return res.status(400).json({ code: "missing_name", message: "请选择姓名" });
+    if (LEADER_NAMES.indexOf(name) >= 0) {
+      return res.status(403).json({ code: "leader_use_admin_code", message: "SL 请使用负责人口令" });
+    }
 
     const token = signToken({ name, role: "member", username: name });
     return res.json({
