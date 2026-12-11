@@ -215,7 +215,10 @@ async function runReminders(options) {
 
     const shiftKey = dateText + "-" + s.p + "-" + s.slot;
     const workTime = period.start + "~" + period.end;
-    const shiftText = period.label;
+    // phrase 类型通常只接受模板预设枚举；白天用“白班”，晚上/夜巡用“夜班”
+    const shiftText = s.p >= 4
+      ? env("REMINDER_PHRASE_NIGHT", "夜班")
+      : env("REMINDER_PHRASE_DAY", "白班");
     try {
       await sendOne(openid, s.name, cfg.templateId, dateText, workTime, shiftText);
       await pool.query("UPDATE subscriptions SET remaining=GREATEST(remaining-1,0) WHERE openid=? AND template_id=?", [openid, cfg.templateId]);
