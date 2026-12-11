@@ -1,6 +1,7 @@
 const express = require("express");
 const { initDb, getPool, addAudit } = require("./db");
-const { verifyPassword, signToken, requireAdmin } = require("./auth");
+const { verifyPassword, signToken, verifyToken, requireAdmin } = require("./auth");
+const reminder = require("./reminder");
 
 const app = express();
 app.use(express.json({ limit: "512kb" }));
@@ -20,6 +21,21 @@ const LEADER_NAMES = ["张超", "周浩", "颜晨涛", "mcdazhu", "段旭明", "
 
 function apiKey() {
   return (process.env.TIMETABLE_API_KEY || "").trim();
+}
+
+function requireUser(req, res, next) {
+  const token = req.headers["x-auth-token"] || (req.headers.authorization || "").replace(/^Bearer\s+/i, "");
+  const user = verifyToken(token);
+  if (!user) return res.status(401).json({ code: "unauthorized", message: "请先登录" });
+  req.user = user;
+  next();
+}
+
+function requireCron(req, res, next) {
+  const secret = (process.env.CRON_SECRET || "").trim();
+  const got = req.headers["x-cron-secret"] || req.query.secret || "";
+  if (!secret || got !== secret) return res.status(403).json({ code: "forbidden", message: "cron secret invalid" });
+  next();
 }
 
 function sleep(ms) {
@@ -85,6 +101,25 @@ app.post("/api/login", async (req, res) => {
   try {
     const body = req.body || {};
     const mode = body.mode === "account" ? "account" : "member";
+    let openid = "";
+
+    if (body.wxCode) {
+      try {
+        const wx = await reminder.exchangeCode(String(body.wxCode));
+        openid = wx && wx.openid ? wx.openid : "";
+      } catch (e) {
+        console.warn("wx code exchange failed: " + String(e.message || e));
+      }
+    }
+
+    const bindOpenid = async (name) => {
+      if (!openid || !name) return;
+      const pool = getPool();
+      await pool.query(
+        "INSERT INTO wx_users (openid, member_name) VALUES (?, ?) ON DUPLICATE KEY UPDATE member_name=VALUES(member_name)",
+        [openid, name]
+      );
+    };
 
     if (mode === "account") {
       const username = String(body.username || "").trim();
@@ -101,7 +136,8 @@ app.post("/api/login", async (req, res) => {
       if (!account || !verifyPassword(password, account.password_hash)) {
         return res.status(401).json({ code: "bad_credentials", message: "账号或密码不正确" });
       }
-      const token = signToken({ name: account.name, role: account.role, username: account.username });
+      await bindOpenid(account.name);
+      const token = signToken({ name: account.name, role: account.role, username: account.username, openid });
       return res.json({
         ok: true,
         token,
@@ -118,7 +154,8 @@ app.post("/api/login", async (req, res) => {
         return res.status(403).json({ code: "not_leader", message: "该账号不是负责人" });
       }
       const adminName = name || (process.env.ADMIN_NAME || process.env.ADMIN_USERNAME || "mcdazhu").trim();
-      const token = signToken({ name: adminName, role: "admin", username: adminName });
+      await bindOpenid(adminName);
+      const token = signToken({ name: adminName, role: "admin", username: adminName, openid });
       return res.json({
         ok: true,
         token,
@@ -134,7 +171,8 @@ app.post("/api/login", async (req, res) => {
       return res.status(403).json({ code: "leader_use_admin_code", message: "SL 请使用负责人口令" });
     }
 
-    const token = signToken({ name, role: "member", username: name });
+    await bindOpenid(name);
+    const token = signToken({ name, role: "member", username: name, openid });
     return res.json({
       ok: true,
       token,
@@ -142,6 +180,36 @@ app.post("/api/login", async (req, res) => {
     });
   } catch (e) {
     res.status(500).json({ code: "login_failed", message: String(e.message || e) });
+  }
+});
+
+app.get("/api/reminder/config", (req, res) => {
+  res.json(Object.assign({ ok: true }, reminder.publicConfig()));
+});
+
+app.post("/api/reminder/subscribe", requireUser, async (req, res) => {
+  try {
+    const cfg = reminder.publicConfig();
+    const templateId = String((req.body && req.body.templateId) || cfg.templateId || "").trim();
+    if (!cfg.enabled || !templateId) {
+      return res.status(400).json({ code: "no_template", message: "管理员还没有配置提醒模板" });
+    }
+    if (!req.user.openid) {
+      return res.status(400).json({ code: "no_openid", message: "缺少微信身份，请退出重新登录" });
+    }
+    const result = await reminder.subscribe(req.user.openid, req.user.name, templateId, 1);
+    res.json({ ok: true, remainingAdded: result.count });
+  } catch (e) {
+    res.status(500).json({ code: "subscribe_failed", message: String(e.message || e) });
+  }
+});
+
+app.post("/api/reminder/run", requireCron, async (req, res) => {
+  try {
+    const result = await reminder.runReminders();
+    res.json(result);
+  } catch (e) {
+    res.status(500).json({ code: "reminder_failed", message: String(e.message || e) });
   }
 });
 

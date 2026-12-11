@@ -79,6 +79,37 @@ async function initDb() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
   `);
 
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS wx_users (
+      openid VARCHAR(128) NOT NULL PRIMARY KEY,
+      member_name VARCHAR(64) NOT NULL,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS subscriptions (
+      openid VARCHAR(128) NOT NULL,
+      template_id VARCHAR(128) NOT NULL,
+      remaining INT NOT NULL DEFAULT 0,
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      PRIMARY KEY (openid, template_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS reminder_logs (
+      id BIGINT AUTO_INCREMENT PRIMARY KEY,
+      openid VARCHAR(128) NOT NULL,
+      member_name VARCHAR(64) NOT NULL,
+      shift_key VARCHAR(128) NOT NULL,
+      status VARCHAR(32) NOT NULL,
+      message VARCHAR(255) DEFAULT '',
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE KEY uniq_shift (openid, shift_key)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
   const username = (process.env.ADMIN_USERNAME || "mcdazhu").trim();
   const password = process.env.ADMIN_PASSWORD || "";
   const name = (process.env.ADMIN_NAME || username).trim();
