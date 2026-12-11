@@ -187,6 +187,14 @@ app.get("/api/reminder/config", (req, res) => {
   res.json(Object.assign({ ok: true }, reminder.publicConfig()));
 });
 
+app.get("/api/reminder/diag", requireCron, async (req, res) => {
+  try {
+    res.json(await reminder.diag());
+  } catch (e) {
+    res.status(500).json({ ok: false, error: String(e.message || e) });
+  }
+});
+
 app.post("/api/reminder/subscribe", requireUser, async (req, res) => {
   try {
     const cfg = reminder.publicConfig();

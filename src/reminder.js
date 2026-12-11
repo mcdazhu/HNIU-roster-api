@@ -51,6 +51,15 @@ async function accessToken(force) {
   return tokenCache.token;
 }
 
+async function diag() {
+  try {
+    const token = await accessToken(true);
+    return { ok: true, tokenLength: token.length, appid: appid() ? "set" : "missing" };
+  } catch (e) {
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
 function publicConfig() {
   const templateId = env("REMINDER_TEMPLATE_ID", "SmbI8gfHJLnIrHTEm9c1NCW6lS7nkY8OhUsoMD9edo4");
   return {
@@ -238,6 +247,7 @@ async function runReminders(options) {
 
 module.exports = {
   exchangeCode,
+  diag,
   publicConfig,
   subscribe,
   runReminders
