@@ -145,10 +145,103 @@ async function sendOne(openid, name, templateId, dateText, workTime, shiftText) 
   return json;
 }
 
+async function sendTodaySummary(name) {
+  const cfg = publicConfig();
+  if (!cfg.enabled) return { ok: true, skipped: "no_template" };
+  if (!appid() || !appsecret()) return { ok: true, skipped: "no_app_credentials" };
+
+  const pool = getPool();
+  const now = new Date();
+  const sh = new Date(now.getTime() + 8 * 3600 * 1000);
+  const y = sh.getUTCFullYear();
+  const m = sh.getUTCMonth() + 1;
+  const d = sh.getUTCDate();
+  const dateText = y + "-" + String(m).padStart(2, "0") + "-" + String(d).padStart(2, "0");
+
+  const termStart = env("TERM_START", "2026-08-31");
+  const start = new Date(termStart + "T00:00:00+08:00");
+  const today = new Date(dateText + "T00:00:00+08:00");
+  const diffDays = Math.floor((today.getTime() - start.getTime()) / 86400000);
+  if (diffDays < 0) return { ok: true, skipped: "before_term" };
+  const week = Math.floor(diffDays / 7) + 1;
+  const day = (diffDays % 7) + 1;
+  if (week < 1 || week > 30) return { ok: true, skipped: "week_out_of_range" };
+
+  const [rows] = await pool.query("SELECT data FROM roster_weeks WHERE week=? LIMIT 1", [week]);
+  if (!rows.length) return { ok: true, skipped: "no_roster", week };
+  let roster = {};
+  try { roster = JSON.parse(rows[0].data); } catch (e) {}
+
+  const todayShifts = [];
+  for (let p = 0; p < 6; p++) {
+    names(roster.duty && roster.duty[day + "-" + p]).forEach((n, slot) => {
+      if (n === name) todayShifts.push({ p, slot });
+    });
+  }
+  names(roster.night && roster.night["n" + (day - 1)]).forEach((n, slot) => {
+    if (n === name) todayShifts.push({ p: 6, slot });
+  });
+  if (!todayShifts.length) return { ok: true, sent: 0, skipped: "no_shift", week, day, date: dateText };
+
+  const [users] = await pool.query("SELECT openid FROM wx_users WHERE member_name=? LIMIT 1", [name]);
+  if (!users.length) return { ok: true, sent: 0, skipped: "no_openid" };
+  const openid = users[0].openid;
+
+  const shiftKey = dateText + "-summary";
+  const [done] = await pool.query(
+    "SELECT id FROM reminder_logs WHERE openid=? AND shift_key=? LIMIT 1",
+    [openid, shiftKey]
+  );
+  if (done.length) return { ok: true, sent: 0, skipped: "already_sent", date: dateText };
+
+  const [subs] = await pool.query(
+    "SELECT remaining FROM subscriptions WHERE openid=? AND template_id=? LIMIT 1",
+    [openid, cfg.templateId]
+  );
+  if (!subs.length || subs[0].remaining <= 0) return { ok: true, sent: 0, skipped: "no_subscription" };
+
+  todayShifts.sort((a, b) => hhmm(PERIODS[a.p].start) - hhmm(PERIODS[b.p].start));
+  const labels = [...new Set(todayShifts.map(x => PERIODS[x.p].label))];
+  let summaryName = name + " " + labels.join("/");
+  if (summaryName.length > 20) summaryName = name;
+  const allNight = todayShifts.every(x => x.p >= 4);
+  const shiftText = allNight ? "夜班" : "白班";
+  const workTime = PERIODS[todayShifts[0].p].start + "~" + PERIODS[todayShifts[todayShifts.length - 1].p].end;
+
+  try {
+    await sendOne(openid, summaryName, cfg.templateId, dateText, workTime, shiftText);
+  } catch (e) {
+    return { ok: false, sent: 0, skipped: "failed", error: String(e.message || e), date: dateText };
+  }
+
+  await pool.query(
+    "UPDATE subscriptions SET remaining=GREATEST(remaining-1,0) WHERE openid=? AND template_id=?",
+    [openid, cfg.templateId]
+  );
+  await pool.query(
+    "INSERT IGNORE INTO reminder_logs (openid, member_name, shift_key, status, message) VALUES (?, ?, ?, 'sent', ?)",
+    [openid, name, shiftKey, summaryName + " " + shiftText]
+  );
+
+  return {
+    ok: true,
+    sent: 1,
+    skipped: 0,
+    week,
+    day,
+    date: dateText,
+    summary: summaryName,
+    shiftText,
+    workTime
+  };
+}
+
 async function runReminders(options) {
   const opts = options || {};
   const force = !!opts.force;
   const onlyName = String(opts.member || "").trim();
+  const limit = Math.max(0, Number(opts.limit) || 0);
+  const upcomingOnly = !!opts.upcomingOnly;
   const cfg = publicConfig();
   if (!cfg.enabled) return { ok: true, skipped: "no_template" };
   if (!appid() || !appsecret()) return { ok: true, skipped: "no_app_credentials" };
@@ -186,6 +279,7 @@ async function runReminders(options) {
   names(roster.night && roster.night["n" + (day - 1)]).forEach((name, slot) => {
     shifts.push({ p: 6, slot, name });
   });
+  shifts.sort((a, b) => hhmm(PERIODS[a.p].start) - hhmm(PERIODS[b.p].start));
 
   let sent = 0;
   let skipped = 0;
@@ -196,12 +290,24 @@ async function runReminders(options) {
     if (onlyName && s.name !== onlyName) continue;
     const period = PERIODS[s.p];
     const target = hhmm(period.start) - cfg.leadMinutes;
-    // 每 5 分钟跑一次，命中提醒前 10 分钟窗口；force=1 用于手动测试
+    // 手动测试/订阅后立即提醒时不看时间窗口；定时任务仍按提前量
     if (!force && (nowMin < target || nowMin > target + 9)) continue;
+    if (upcomingOnly && nowMin > hhmm(period.end)) continue;
 
     const [users] = await pool.query("SELECT openid FROM wx_users WHERE member_name=? LIMIT 1", [s.name]);
     if (!users.length) { skipped++; results.push({ name: s.name, status: "no_openid" }); continue; }
     const openid = users[0].openid;
+
+    const shiftKey = dateText + "-" + s.p + "-" + s.slot;
+    const [done] = await pool.query(
+      "SELECT id FROM reminder_logs WHERE openid=? AND shift_key=? LIMIT 1",
+      [openid, shiftKey]
+    );
+    if (done.length) {
+      skipped++;
+      results.push({ name: s.name, status: "already_sent" });
+      continue;
+    }
 
     const [subs] = await pool.query(
       "SELECT remaining FROM subscriptions WHERE openid=? AND template_id=? LIMIT 1",
@@ -213,7 +319,6 @@ async function runReminders(options) {
       continue;
     }
 
-    const shiftKey = dateText + "-" + s.p + "-" + s.slot;
     const workTime = period.start + "~" + period.end;
     // phrase 类型通常只接受模板预设枚举；白天用“白班”，晚上/夜巡用“夜班”
     const shiftText = s.p >= 4
@@ -228,6 +333,7 @@ async function runReminders(options) {
       );
       sent++;
       results.push({ name: s.name, status: "sent" });
+      if (limit && sent >= limit) break;
     } catch (e) {
       failed++;
       results.push({ name: s.name, status: "failed", message: String(e.message || e) });
@@ -253,5 +359,6 @@ module.exports = {
   diag,
   publicConfig,
   subscribe,
+  sendTodaySummary,
   runReminders
 };

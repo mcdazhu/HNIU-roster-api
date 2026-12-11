@@ -206,7 +206,8 @@ app.post("/api/reminder/subscribe", requireUser, async (req, res) => {
       return res.status(400).json({ code: "no_openid", message: "缺少微信身份，请退出重新登录" });
     }
     const result = await reminder.subscribe(req.user.openid, req.user.name, templateId, 1);
-    res.json({ ok: true, remainingAdded: result.count });
+    const send = await reminder.sendTodaySummary(req.user.name);
+    res.json({ ok: true, remainingAdded: result.count, reminder: send });
   } catch (e) {
     res.status(500).json({ code: "subscribe_failed", message: String(e.message || e) });
   }
