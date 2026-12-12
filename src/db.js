@@ -98,6 +98,15 @@ async function initDb() {
   `);
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS timetable_cache (
+      id INT NOT NULL PRIMARY KEY,
+      data LONGTEXT NOT NULL,
+      updated_by VARCHAR(64) DEFAULT '',
+      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+  `);
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS reminder_logs (
       id BIGINT AUTO_INCREMENT PRIMARY KEY,
       openid VARCHAR(128) NOT NULL,

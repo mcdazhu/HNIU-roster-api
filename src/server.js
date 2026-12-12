@@ -337,6 +337,19 @@ app.get("/api/timetable/classes", async (req, res) => {
   }
 });
 
+app.get("/api/timetable/cache", async (req, res) => {
+  try {
+    const pool = getPool();
+    const [rows] = await pool.query("SELECT data, updated_at FROM timetable_cache WHERE id=1 LIMIT 1");
+    if (!rows.length) return res.json({ ok: true, classes: {}, empty: true });
+    let classes = {};
+    try { classes = JSON.parse(rows[0].data); } catch (e) {}
+    res.json({ ok: true, classes, updatedAt: rows[0].updated_at, empty: false });
+  } catch (e) {
+    res.status(500).json({ code: "cache_failed", message: String(e.message || e) });
+  }
+});
+
 app.post("/api/timetable/sync", async (req, res) => {
   const input = Array.isArray(req.body && req.body.classes) ? req.body.classes : [];
   const names = [...new Set(input.map(x => String(x || "").trim().replace(/班$/, "")).filter(Boolean))].slice(0, 30);
@@ -352,6 +365,18 @@ app.post("/api/timetable/sync", async (req, res) => {
       errors.push({ class: name, message: String(e.message || e) });
     }
     await sleep(260);
+  }
+
+  if (Object.keys(classes).length) {
+    try {
+      const pool = getPool();
+      await pool.query(
+        "INSERT INTO timetable_cache (id, data, updated_by) VALUES (1, ?, 'roster-sync') ON DUPLICATE KEY UPDATE data=VALUES(data), updated_by=VALUES(updated_by)",
+        [JSON.stringify(classes)]
+      );
+    } catch (e) {
+      console.error("timetable cache save failed", e);
+    }
   }
 
   res.json({
